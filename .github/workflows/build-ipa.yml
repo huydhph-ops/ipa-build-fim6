@@ -1,0 +1,139 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Giai nen source
+        run: |
+          set -e
+          rm -rf _src
+          mkdir -p _src
+          COUNT=0
+          for z in *.zip; do
+            [ -e "$z" ] || continue
+            echo "Giai nen: $z"
+            unzip -o -q "$z" -d _src
+            COUNT=$((COUNT + 1))
+          done
+          if [ "$COUNT" = "0" ]; then
+            echo "Khong co zip trong repo -> dung source co san"
+            mkdir -p _tmp
+            cp -R . _tmp/src 2>/dev/null || true
+            rm -rf _tmp/src/.git
+            mv _tmp/src/* _src/ 2>/dev/null || true
+            rm -rf _tmp
+          fi
+          if [ "$(ls -A _src | wc -l)" = "0" ]; then
+            echo "::error::Khong tim thay source trong repo."
+            exit 1
+          fi
+          echo "----- cay thu muc -----"
+          find _src -maxdepth 3 -not -path '*/.git/*' | head -80
+
+      - name: Nhan dien project
+        id: d
+        run: |
+          set -e
+          PUB=$(find _src -maxdepth 5 -name pubspec.yaml | head -n 1 || true)
+          XW=$(find _src -maxdepth 5 -name '*.xcworkspace' -not -path '*/project.xcworkspace/*' | head -n 1 || true)
+          XP=$(find _src -maxdepth 5 -name '*.xcodeproj' | head -n 1 || true)
+          APP=$(find _src -maxdepth 6 -name '*.app' -type d | head -n 1 || true)
+          if [ -n "$PUB" ]; then
+            KIND=flutter
+            ROOT=$(dirname "$PUB")
+          elif [ -n "$XW" ]; then
+            KIND=xcworkspace
+            ROOT="$XW"
+          elif [ -n "$XP" ]; then
+            KIND=xcodeproj
+            ROOT="$XP"
+          elif [ -n "$APP" ]; then
+            KIND=app
+            ROOT="$APP"
+          else
+            echo "::error::Khong nhan dien duoc project. Can co pubspec.yaml (Flutter), .xcodeproj / .xcworkspace, hoac file .app trong zip."
+            exit 1
+          fi
+          echo "kind=$KIND" >> $GITHUB_OUTPUT
+          echo "root=$ROOT" >> $GITHUB_OUTPUT
+          echo "Nhan dang: $KIND -> $ROOT"
+
+      - name: Cai Flutter
+        if: steps.d.outputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter iOS
+        if: steps.d.outputs.kind == 'flutter'
+        run: |
+          set -e
+          cd "${{ steps.d.outputs.root }}"
+          flutter pub get
+          if [ ! -d ios ]; then
+            echo "Chua co thu muc ios -> tu tao"
+            flutter create --platforms=ios --project-name "$(basename "$(pwd)")" .
+          fi
+          flutter build ios --release --no-codesign
+          APP="$(pwd)/build/ios/iphoneos/Runner.app"
+          test -d "$APP"
+          echo "APP_PATH=$APP" >> $GITHUB_ENV
+
+      - name: Build Xcode
+        if: steps.d.outputs.kind == 'xcworkspace' || steps.d.outputs.kind == 'xcodeproj'
+        run: |
+          set -e
+          ROOT="${{ steps.d.outputs.root }}"
+          if [ "${{ steps.d.outputs.kind }}" = "xcworkspace" ]; then
+            FLAG=-workspace
+          else
+            FLAG=-project
+          fi
+          xcodebuild -list -json $FLAG "$ROOT" > /tmp/list.json
+          SCHEME=$(python3 -c 'import json;d=json.load(open("/tmp/list.json"));p=list(d.values())[0];s=(p.get("workspace") or p.get("project") or p)["schemes"];print(s[0])')
+          echo "Scheme: $SCHEME"
+          xcodebuild $FLAG "$ROOT" -scheme "$SCHEME" -configuration Release -sdk iphoneos \
+            -derivedDataPath "$(pwd)/_dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+          APP=$(find "$(pwd)/_dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          test -d "$APP"
+          echo "APP_PATH=$APP" >> $GITHUB_ENV
+
+      - name: Dung .app co san
+        if: steps.d.outputs.kind == 'app'
+        run: echo "APP_PATH=${{ steps.d.outputs.root }}" >> $GITHUB_ENV
+
+      - name: Dong goi IPA
+        run: |
+          set -e
+          rm -rf _out
+          mkdir -p _out/Payload
+          cp -R "$APP_PATH" _out/Payload/
+          cd _out
+          zip -qry ../App.ipa Payload
+          cd ..
+          ls -lh App.ipa
+          unzip -l App.ipa | head -10
+
+      - name: Tao Release de tai IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: IPA build ${{ github.run_number }}
+          body: "File .ipa chua ky (unsigned). Tai ve roi ky bang ESign / Sideloadly."
+          files: App.ipa
